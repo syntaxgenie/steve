@@ -1,0 +1,66 @@
+# EV charger environment: build, test, then deploy to the EV VM on every push to ev-prod.
+# The VM side is deploy/ev/ev-steve-deploy.sh: it backs up the database, refuses while a car is charging,
+# and goes back to the previous version if the new one does not start.
+#
+# Repository secrets:
+#   EV_SSH_HOST  VM address
+#   EV_SSH_USER  VM user
+#   EV_SSH_KEY   private key that can only run the deploy script
+name: EV-PROD CI/CD
+
+on:
+  push:
+    branches: [ ev-prod ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ev-prod-deploy
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'syntaxgenie/steve'
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: mariadb:10.11
+        env:
+          TZ: +00:00
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: stevedb_test_2aa6a783d47d
+          MARIADB_USER: steve
+          MARIADB_PASSWORD: changeme
+        ports:
+          - 3306:3306
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=10s --health-timeout=5s --health-retries=6
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '25'
+          distribution: temurin
+          cache: maven
+      - name: Build and test
+        run: ./mvnw -B -V -Dmaven.javadoc.skip=true -Ptest,mariadb clean package
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Deploy on the VM
+        env:
+          EV_SSH_KEY: ${{ secrets.EV_SSH_KEY }}
+          EV_SSH_HOST: ${{ secrets.EV_SSH_HOST }}
+          EV_SSH_USER: ${{ secrets.EV_SSH_USER }}
+        run: |
+          install -d -m 700 ~/.ssh
+          (umask 077; printf '%s\n' "$EV_SSH_KEY" > ~/.ssh/ev.pem)
+          ssh-keyscan -H "$EV_SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh -i ~/.ssh/ev.pem -o ServerAliveInterval=30 "$EV_SSH_USER@$EV_SSH_HOST" "$GITHUB_SHA"
+
+      - name: Clean up
+        if: always()
+        run: rm -f ~/.ssh/ev.pem
